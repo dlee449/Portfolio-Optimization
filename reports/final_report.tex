@@ -1,0 +1,382 @@
+\documentclass[10pt,twocolumn,a4paper]{article}
+
+\usepackage[top=0.3in,bottom=0.4in,left=0.35in,right=0.35in,includefoot,footskip=18pt]{geometry}
+\usepackage{graphicx}
+\usepackage{amsmath}
+\usepackage{amssymb}
+\usepackage{booktabs}
+\usepackage{caption}
+\usepackage{subcaption}
+\captionsetup{font={footnotesize}}
+\usepackage{dblfloatfix}
+\usepackage{float}
+\usepackage{hyperref}
+\usepackage{xcolor}
+\usepackage{authblk}
+\usepackage{microtype}
+\usepackage{titlesec}
+\usepackage{titling}
+
+\hypersetup{
+    colorlinks=true,
+    linkcolor=blue!60!black,
+    citecolor=blue!60!black,
+    urlcolor=blue!60!black
+}
+
+\titleformat*{\section}{\large\bfseries}
+\titleformat*{\subsection}{\normalsize\bfseries}
+\titlespacing*{\section}{0pt}{6pt}{3pt}
+\titlespacing*{\subsection}{0pt}{4pt}{2pt}
+
+\setlength{\textfloatsep}{6pt plus 1pt minus 1pt}
+\setlength{\floatsep}{6pt plus 1pt minus 1pt}
+\setlength{\intextsep}{6pt plus 1pt minus 1pt}
+\setlength{\abovecaptionskip}{6pt}
+\setlength{\belowcaptionskip}{-4pt}
+
+
+
+\graphicspath{{../outputs/}}
+
+\title{\fontsize{14pt}{15pt}\selectfont\bfseries High-Performance Portfolio Optimization with Convex Reformulations}
+
+\author{DS-GA 1019 Advanced Python -- Final Project}
+\date{David Lee (dhl9434), Yoonseol Winter Jang (yj3496), Donggyu Kim (dk5406)}
+
+\begin{document}
+
+\twocolumn[
+  \begin{@twocolumnfalse}
+    \maketitle
+    \begin{abstract}
+    \noindent We compare two portfolio optimization strategies - Max Sharpe (risk-adjusted returns) and Conditional Value-at-Risk (CVaR, tail-risk minimization), over a 1{,}080-configuration grid search across 12 core asset ETFs and 2{,}582 trading days. We replace flawed iterative \texttt{SLSQP} formulations with mathematically guaranteed convex programs (Charnes--Cooper for Max Sharpe; Rockafellar--Uryasev LP for CVaR) solved by Clarabel. Profiling reveals that solver calls were never the bottleneck: \texttt{pandas} EWMA preprocessing consumed 80--90\% of runtime. Replacing \texttt{pandas} with contiguous \texttt{NumPy} arrays yields 5.28$\times$ (Max Sharpe) and 2.97$\times$ (CVaR) per-backtest speedups. A Master--Worker MPI architecture (1+7 ranks) further reduces the full grid search from $\sim$51.5 minutes (sequential) to $\sim$7.4 minutes, achieving 6.95$\times$ speedup and 99.3\% worker efficiency. Despite these improvements, after transaction costs are introduced, the passive 60/40 benchmark outperforms both active strategies in out-of-sample risk-adjusted returns.
+    \end{abstract}
+    \vspace{1em}
+  \end{@twocolumnfalse}
+]
+
+\section{Introduction}
+
+\subsection{Project Objective}
+This project builds a runtime-engineered framework for dynamically comparing two portfolio optimization strategies under a large hyperparameter grid: \emph{Max Sharpe}, which targets risk-adjusted returns, and \emph{CVaR}, which minimizes expected tail loss. The grid spans 1{,}080 configurations covering transaction costs, weight caps, training windows, rebalance intervals, EWMA decay, and CVaR confidence levels. The goal is twofold: (i) deliver a numerically reliable solver pipeline and (ii) make a sweep of this size tractable on a workstation.
+
+\subsection{Scope and Dataset}
+The universe consists of 12 core ETFs covering U.S. equity (\texttt{SPY}, \texttt{QQQ}, \texttt{IWM}), international equity (\texttt{EFA}, \texttt{EEM}), fixed income (\texttt{BND}, \texttt{TLT}, \texttt{LQD}, \texttt{HYG}), and alternatives (\texttt{GLD}, \texttt{VNQ}, \texttt{DBC}). Daily returns span 2{,}582 trading days from January 2016 to April 2026. The benchmark for active comparison is the canonical 60\% \texttt{SPY} / 40\% \texttt{BND} portfolio.
+
+\subsection{The Computational Challenge}
+Each configuration runs a full sliding-window backtest: at every rebalance date, the system recomputes a covariance estimate, refits a shrinkage model, and re-solves an optimization problem. Even a single configuration may invoke the solver hundreds of times; multiplied across 1{,}080 grid points, this is millions of solver calls. The challenge is compounded by the nature of the objectives - Max Sharpe is fractional and non-convex in raw form; CVaR is non-smooth - meaning naive iterative solvers either get stuck or fail outright.
+
+\section{Methodology and Mathematical Formulations}
+
+This section traces the transition from naive iterative optimization to mathematically guaranteed convex programs.
+
+\subsection{Iterative Baselines}
+Both objectives were initially implemented with \texttt{scipy.optimize.minimize} using \texttt{SLSQP}. Max Sharpe was posed directly as
+\begin{equation}
+\max_{w \in \Delta_n} \frac{w^\top \mu - r_f}{\sqrt{w^\top \Sigma w}}, \quad 0 \le w_i \le \bar{w},
+\end{equation}
+where $\Delta_n$ denotes the simplex. CVaR was implemented through the Rockafellar--Uryasev auxiliary form, but solved with the same nonlinear gradient method.
+
+\textbf{Flaw identified.} Gradient-based descent on the fractional Sharpe objective is non-convex and routinely converges to local minima that depend on the starting point. The CVaR objective contains kinks at every $\max(\cdot, 0)$ term, leaving \texttt{SLSQP} chasing subgradients that the solver does not formally support. In our validation runs, the iterative CVaR backtest failed to reach a clean optimum on roughly 79\% of rebalance dates, producing weight estimates that were neither feasible nor optimal in any meaningful sense.
+
+\subsection{Convex Reformulations}
+
+\setcounter{figure}{1}
+\begin{figure*}[b!]
+\centering
+\includegraphics[width=0.75\textwidth]{notebook1_validation_equity_curve.png}
+\captionsetup{width=0.75\textwidth}
+\caption{Equity curves under the matched validation configuration. The convex solver produces a stable, optimal trajectory; the iterative path drifts as the solver fails to converge cleanly on non-smooth dates.}
+\label{fig:val_equity}
+\end{figure*}
+
+\paragraph{Max Sharpe via Charnes--Cooper.}
+The fractional Sharpe ratio admits a classic linear-fractional transformation \cite{charnes1962}. Introducing $y = \kappa w$ and $\kappa > 0$, the problem becomes a convex quadratic program:
+\begin{align}
+\min_{y, \kappa}\quad & y^\top \Sigma y \\
+\text{s.t.}\quad & (\mu - r_f)^\top y = 1, \nonumber \\
+& \mathbf{1}^\top y = \kappa, \nonumber \\
+& 0 \le y \le \bar{w}\,\kappa, \quad \kappa \ge \epsilon. \nonumber
+\end{align}
+The original portfolio is recovered as $w = y / \kappa$. This guarantees a unique global optimum on every rebalance.
+
+\paragraph{CVaR via Rockafellar--Uryasev LP.}
+Following the Rockafellar--Uryasev formulation \cite{rockafellar2000}, CVaR at confidence $\beta$ is exactly the optimal value of a linear program with auxiliary variables $\alpha$ (a VaR proxy) and slack scenarios $z_s$:
+\begin{align}
+\min_{w, \alpha, z}\quad & \alpha + \frac{1}{(1-\beta) S} \sum_{s=1}^{S} z_s \\
+\text{s.t.}\quad & z_s \ge -r_s^\top w - \alpha, \nonumber \\
+& z_s \ge 0, \quad \mathbf{1}^\top w = 1, \quad 0 \le w \le \bar{w}, \nonumber
+\end{align}
+where $r_s$ is the $s$-th historical scenario. The non-smooth $\max$ disappears into linear constraints.
+
+\subsection{The Clarabel Solver}
+Both convex reformulations are modelled through \emph{CVXPY} \cite{cvxpy} and solved using \emph{Clarabel} \cite{clarabel}, an open-source C\nolinebreak[4]\hspace{-.05em}\raisebox{.4ex}{\tiny\bf++} interior-point solver designed for convex conic optimization (LP, QP, SOCP). Clarabel was chosen for three reasons: it handles the conic structure of both formulations natively, it returns provable global optima, and its compiled core sidesteps the per-iteration Python overhead that dominates pure-Python optimizers. Across the validation runs, Clarabel reached an \texttt{optimal} status on 100\% of rebalance dates for both Max Sharpe and CVaR.
+
+
+\section{Runtime Engineering and Python Optimization}
+
+This section is the engineering core of the project: it traces the work from solver validation through bottleneck profiling, vectorization, and finally hardware-level scaling via MPI.
+
+\subsection{Mathematical Validation: Iterative vs.\ Convex}
+
+Under a fixed validation configuration, the iterative and convex implementations were run side-by-side on the same rebalance schedule. Figure~\ref{fig:val_solve_time} shows per-rebalance solve time, and Figure~\ref{fig:val_equity} shows the resulting equity curves.
+
+\setcounter{figure}{0}
+\begin{figure}[H]
+\centering
+\includegraphics[width=\linewidth]{notebook1_validation_solve_time.png}
+\caption{Per-rebalance solve time for iterative SLSQP (red) vs.\ Clarabel-backed convex (green) for Max Sharpe and CVaR.}
+\label{fig:val_solve_time}
+\end{figure}
+
+\begin{table}[H]
+\centering
+\label{tab:validation_summary}
+\small
+\begin{tabular}{lcc}
+\toprule
+\textbf{Metric} & \textbf{Iterative} & \textbf{Convex} \\
+\midrule
+Optimal solve rate (Max Sharpe) & $\sim$1\% & 100\% \\
+Optimal solve rate (CVaR)       & $\sim$21\% & 100\% \\
+Mean solve time / rebalance (s) & 0.006 (MS) & 0.021 (MS) \\
+                                 & 0.022 (CV) & 0.026 (CV) \\
+Sharpe (validation backtest)    &  0.392 (MS) & 0.437 (MS) \\
+                                 & 0.527 (CV) & 0.543 (CV) \\
+Max drawdown                    &  -0.323 (MS) & -0.300 (MS) \\
+                                 & -0.182 (CV) & -0.179 (CV) \\
+\bottomrule
+\end{tabular}
+\caption{Validation results: iterative vs.\ convex.}
+\end{table}
+
+
+These results show a clear advantage for the convex pipeline: it reaches optimal solver status on every rebalance, while iterative CVaR fails to converge on roughly 79\% of dates. The convex solver is not faster per call, but its advantage is reliability.
+
+The initial computational overhead for the Maximum Sharpe rebalance is significantly higher due to the EWMA covariance estimation, Ledoit-Wolf shrinkage, PSD regularization, and CVXPY quadratic setup. By contrast, the CVaR approach avoids these covariance and quadratic canonicalization bottlenecks due to its direct linear formulation, not resulting in a spike as shown in Max-Sharpe's case.
+
+\subsection{Bottleneck Identification}
+
+We profiled the convex pipeline with \texttt{cProfile} and then drilled into hotspots with \texttt{line\_profiler}. The result was unexpected: the C\nolinebreak[4]\hspace{-.05em}\raisebox{.4ex}{\tiny\bf++} Clarabel solver was \emph{not} the dominant cost. Instead, 80--90\% of total runtime was spent in pre-solver preprocessing - specifically the \texttt{pandas} EWMA mean and rolling covariance operations, plus the construction of intermediate \texttt{DataFrame}s for the Ledoit--Wolf shrinkage step \cite{ledoitwolf}.
+
+\textbf{Why this matters.} A naive optimization effort would have targeted the solver. Profiling showed that even a 2$\times$ speedup of Clarabel would shave only a handful of percent off total runtime; the real lever was \texttt{pandas} overhead.
+
+\setcounter{figure}{3}
+\begin{figure*}[b]
+\centering
+\includegraphics[width=0.75\textwidth]{notebook2_allocation_over_time.png}
+\caption{Allocation over time for the selected Max Sharpe (left) and CVaR (right) configurations at cost = 10 bps.}
+\label{fig:allocations}
+\end{figure*}
+
+\subsection{Array Vectorization}
+
+
+Based on the profiling results, we rewrote both backtests to operate exclusively on pre-allocated, contiguous \texttt{NumPy} arrays. The rewrite eliminates: per-iteration \texttt{DataFrame} construction, \texttt{ewm} method dispatch, label-based alignment, and intermediate copies in the covariance path. EWMA is reduced to a single windowed weight vector and two BLAS-friendly contractions.
+
+
+\begin{table}[H]
+\centering
+\label{tab:pipeline_speedup}
+\small
+\begin{tabular}{lccc}
+\toprule
+\textbf{Model} & \textbf{Convex (s)} & \textbf{Optimized (s)} & \textbf{Speedup} \\
+\midrule
+Max Sharpe & 2.586 & 0.490 & 5.28$\times$ \\
+CVaR       & 3.067 & 1.031 & 2.97$\times$ \\
+\bottomrule
+\end{tabular}
+\caption{Per-backtest pipeline runtime under matched configuration.}
+\end{table}
+
+After the rewrite, EWMA is a fraction of a millisecond per call. Cython was scoped as a fallback but ultimately deemed unnecessary: the \texttt{NumPy}-only path was already cheap enough that further C-level acceleration would have produced negligible end-to-end gains.
+
+\subsection{Scaling with MPI}
+
+With single-configuration runtime minimized, we scale across configurations using \texttt{mpi4py} \cite{mpi4py} in a Master--Worker layout (1 master + 7 compute workers). The master broadcasts the returns matrix once, then dispatches grid tasks one-at-a-time on a pull basis to whichever worker is idle. This dynamic scheduling absorbs the natural variance in per-task runtime, since rebalance frequency and training window length dominate task duration, and the resulting wall-time reduction is summarized in Table~\ref{tab:mpi_timing}.
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabular}{lc}
+\toprule
+\textbf{Quantity} & \textbf{Value} \\
+\midrule
+Sequential (implied) wall time   & $\sim$51.5 min \\
+Observed MPI wall time           & $\sim$7.4 min  \\
+Speedup                          & 6.95$\times$   \\
+Worker efficiency                & 99.3\%         \\
+Load balance                     & 0.99           \\
+\bottomrule
+\end{tabular}
+\caption{MPI grid-search timing (1{,}080 tasks, 1 master + 7 workers).}
+\label{tab:mpi_timing}
+\end{table}
+
+
+The 99.3\% efficiency reflects two design choices: (i) the master never blocks workers waiting for synchronous broadcast, and (ii) tasks are short enough that startup amortization is invisible. Combined with the per-backtest vectorization, the end-to-end speedup against the original \texttt{pandas}-based convex pipeline is well over an order of magnitude.
+
+\section{Portfolio Optimization Results and Financial Evaluation}
+
+Having successfully engineered the runtime to execute millions of mathematically guaranteed convex solves in under five minutes, we now analyze the financial implications of the 1{,}080-configuration grid search.
+
+\subsection{Sensitivity to Transaction Costs}
+
+Transaction friction is the dominant moderator of strategy performance. Figure~\ref{fig:sharpe_decay} traces how the best net Sharpe changes as cost rises from zero to 30 basis points, while Tables~\ref{tab:ms_top3} and~\ref{tab:cvar_top3} report the best-performing Max Sharpe and CVaR configurations at each transaction-cost level.
+
+\setcounter{figure}{2}
+\begin{figure}[H]
+\centering
+\includegraphics[width=\linewidth]{notebook2_sharpe_decay_by_cost.png}
+\caption{Best net Sharpe by transaction cost.}
+\label{fig:sharpe_decay}
+\end{figure}
+
+\textbf{Analysis.} For Max Sharpe, the optimum is remarkably stable across costs: 252-day window, 42-day step, lambda 0.97, weight cap 0.25. For CVaR, the optimum \emph{shifts} as costs rise - high-frequency 5-day rebalancing on a 126-day window dominates at zero cost, but at 30 bps, the optimum migrates to 252- or 504-day windows with 42-day rebalancing. Higher friction structurally pushes both strategies toward longer training horizons and lower turnover.
+
+\begin{table}[H]
+\centering
+\scriptsize
+\begin{tabular}{cccccc}
+\toprule
+\textbf{Cost} & \textbf{$\bar{w}$} & \textbf{Win} & \textbf{Step} & \textbf{$\lambda$} & \textbf{Sharpe} \\
+\midrule
+0.0000 & 0.25 & 252 & 42 & 0.85 & 0.739 \\
+0.0000 & 0.25 & 252 & 42 & 0.97 & 0.722 \\
+0.0000 & 0.40 & 252 & 42 & 0.97 & 0.719 \\
+\midrule
+0.0010 & 0.25 & 252 & 42 & 0.97 & 0.664 \\
+0.0010 & 0.25 & 252 & 42 & 0.85 & 0.664 \\
+0.0010 & 0.40 & 252 & 42 & 0.97 & 0.654 \\
+\midrule
+0.0030 & 0.25 & 252 & 42 & 0.97 & 0.548 \\
+0.0030 & 0.40 & 252 & 42 & 0.97 & 0.521 \\
+0.0030 & 0.25 & 252 & 42 & 0.85 & 0.511 \\
+\bottomrule
+\end{tabular}
+\caption{Max Sharpe top-3 configurations by transaction cost.}
+\label{tab:ms_top3}
+\end{table}
+
+\begin{table}[H]
+\centering
+\scriptsize
+\begin{tabular}{cccccc}
+\toprule
+\textbf{Cost} & \textbf{$\bar{w}$} & \textbf{Win} & \textbf{Step} & \textbf{$\beta$} & \textbf{R/CVaR} \\
+\midrule
+0.0000 & 0.60 & 126 & 5  & 0.975 & 52.23 \\
+0.0000 & 0.40 & 126 & 5  & 0.975 & 51.76 \\
+0.0000 & 0.60 & 126 & 5  & 0.990 & 46.84 \\
+\midrule
+0.0010 & 0.60 & 126 & 5  & 0.975 & 45.97 \\
+0.0010 & 0.40 & 126 & 5  & 0.975 & 45.62 \\
+0.0010 & 0.25 & 252 & 42 & 0.990 & 42.81 \\
+\midrule
+0.0030 & 0.25 & 252 & 42 & 0.990 & 39.77 \\
+0.0030 & 0.25 & 252 & 42 & 0.900 & 38.46 \\
+0.0030 & 0.25 & 504 & 42 & 0.990 & 37.52 \\
+\bottomrule
+\end{tabular}
+\caption{CVaR top-3 configurations by transaction cost.}
+\label{tab:cvar_top3}
+\end{table}
+
+\subsection{Strategy Behavior: Max Sharpe vs.\ CVaR}
+
+The allocation panels highlight the different trading behavior of the two strategies. Max Sharpe chases absolute return and concentrates aggressively in whichever asset's recent risk-adjusted excess return is highest; this generates large allocation swings and high turnover, which compound transaction drag. CVaR, by contrast, structurally penalizes left-tail loss, producing a remarkably stable allocation that holds through market turbulence (notably the early-2020 and 2022 drawdowns) with only modest reweighting.
+
+The empirical turnover gap is dramatic: the selected Max Sharpe configuration averages roughly 0.93 in absolute weight change per rebalance, while the selected CVaR configuration averages 0.075 - more than an order of magnitude lower.
+
+\subsection{Active vs.\ Passive Benchmark}
+
+We next compare each selected active strategy against its aligned 60/40 benchmark. Figures~\ref{fig:ms_compare} and~\ref{fig:cvar_compare} show the equity and drawdown paths, while Table~\ref{tab:bench_compare} summarizes the main performance metrics.
+
+\setcounter{figure}{4}
+\begin{figure*}[ht!]
+\centering
+\includegraphics[width=0.75\textwidth]{notebook2_ms_comparison.png}
+\caption{Max Sharpe vs.\ 60/40 benchmark (aligned start). Cumulative equity (left) and drawdown (right).}
+\label{fig:ms_compare}
+\end{figure*}
+
+\setcounter{figure}{5}
+\begin{figure*}[ht!]
+\centering
+\includegraphics[width=0.75\textwidth]{notebook2_cvar_comparison.png}
+\caption{CVaR vs.\ 60/40 benchmark (aligned start). Cumulative equity (left) and drawdown (right).}
+\label{fig:cvar_compare}
+\end{figure*}
+
+\begin{table}[H]
+\centering
+\setlength{\tabcolsep}{3pt}
+\scriptsize
+\begin{tabular}{lccccc}
+\toprule
+\textbf{Strategy} & \textbf{Tot.\ Ret} & \textbf{Ann.\ Ret} & \textbf{Vol} & \textbf{Sharpe} & \textbf{MDD} \\
+\midrule
+Max Sharpe           & 0.767 & 0.064 & 0.100 & 0.664 & $-0.218$ \\
+60/40 (MS-aligned)   & 1.154 & 0.087 & 0.116 & 0.773 & $-0.233$ \\
+\midrule
+CVaR                 & 0.419 & 0.037 & 0.061 & 0.624 & $-0.180$ \\
+60/40 (CVaR-aligned) & 1.238 & 0.086 & 0.114 & 0.784 & $-0.233$ \\
+\bottomrule
+\end{tabular}
+\captionsetup{width=0.75\textwidth}
+\caption{Out-of-sample performance vs.\ 60/40 benchmark, cost = 10 bps.}
+\label{tab:bench_compare}
+\end{table}
+
+\textbf{Analysis.} This is the project's hardest financial result. Despite a mathematically optimal solver, profiling-driven runtime engineering, and a 1{,}080-configuration sweep selecting the best out-of-sample performer at the realistic 10-bps cost, both active strategies are out-Sharped by the passive 60/40 benchmark. Max Sharpe's underperformance is a turnover story - execution drag erodes the very excess return the optimizer is chasing. CVaR's underperformance is a different story: the strategy's tail-risk discipline produces materially lower volatility and a shallower maximum drawdown, but at the cost of giving up too much upside to compete on Sharpe alone.
+
+\section{Conclusion and Future Work}
+
+\subsection{Engineering Achievements}
+This project shows why profiling should come before optimization. Naive intuition pointed at the solver; profiling pointed at \texttt{pandas}. Eliminating intermediate \texttt{DataFrame}s and inlining EWMA into pre-allocated \texttt{NumPy} arrays produced the bulk of the per-backtest speedup, after which Clarabel's already-fast convex solves were no longer rate-limiting. MPI then converted what would have been a single-machine sweep into a tractable multi-process workload at near-ideal worker efficiency.
+
+\subsection{Financial Takeaway}
+The engineering work made the full grid search computationally tractable, but the financial results show that faster and more reliable optimization does not necessarily lead to better out-of-sample performance. With realistic transaction costs, the simple 60/40 benchmark remains difficult to beat on a risk-adjusted basis. A likely reason is that the single-period Sharpe and CVaR objectives do not fully internalize the multi-period cost of turnover.
+
+\subsection{Future Implementation}
+The natural next step is to fold transaction-cost penalties \emph{directly} into the convex objective rather than reacting to them post-hoc. For Max Sharpe, this means adding an L1 turnover penalty $\lambda \|w_t - w_{t-1}\|_1$ to the Charnes--Cooper reformulation; for CVaR, the same penalty can ride alongside the existing LP structure, preserving convexity and keeping Clarabel as the back end. A second direction is to replace the EWMA expected-return estimate with a learned alpha signal: any predictive overlay that produces a vector of conditional expected returns can be plugged directly into the existing pipeline.
+
+\begin{thebibliography}{8}
+\setlength{\itemsep}{0pt}
+\setlength{\parskip}{0pt}
+
+\bibitem{charnes1962}
+A. Charnes and W. W. Cooper.
+\newblock Programming with linear fractional functionals.
+\newblock \emph{Naval Research Logistics Quarterly}, 9(3--4):181--186, 1962.
+
+\bibitem{rockafellar2000}
+R. T. Rockafellar and S. Uryasev.
+\newblock Optimization of conditional value-at-risk.
+\newblock \emph{Journal of Risk}, 2(3):21--41, 2000.
+
+\bibitem{clarabel}
+P. J. Goulart and Y. Chen.
+\newblock Clarabel: An interior-point solver for conic programs with quadratic objectives.
+\newblock \url{https://clarabel.org/}, 2024.
+
+\bibitem{cvxpy}
+S. Diamond and S. Boyd.
+\newblock CVXPY: A Python-embedded modeling language for convex optimization.
+\newblock \emph{Journal of Machine Learning Research}, 17(83):1--5, 2016.
+
+\bibitem{ledoitwolf}
+O. Ledoit and M. Wolf.
+\newblock A well-conditioned estimator for large-dimensional covariance matrices.
+\newblock \emph{Journal of Multivariate Analysis}, 88(2):365--411, 2004.
+
+\bibitem{mpi4py}
+L. Dalcin et al.
+\newblock mpi4py: Status update after 12 years of development.
+\newblock \emph{Computing in Science \& Engineering}, 23(4):47--54, 2021.
+
+\end{thebibliography}
+
+\end{document}
